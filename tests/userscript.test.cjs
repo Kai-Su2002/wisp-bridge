@@ -326,6 +326,80 @@ test('skip interrupts a GM download while the next file still commits',async()=>
   assert.equal(sent[0].files[0].fileName,'data.csv');
 });
 
+// A WeChat article of three pictures, the first standing in it twice.
+const PNG=Uint8Array.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3,4]);
+const JPG=Uint8Array.from([0xff,0xd8,0xff,0xe0,5,6,7,8]);
+const pic=n=>`https://mmbiz.qpic.cn/p${n}/640?from=appmsg#imgIndex=${n}`;
+function wechat(send,download){
+  const p=page(article.url);
+  const markdown=[1,1,2,3].map(n=>`![图 ${n}](${pic(n)})`).join('\n\n')+'\n\n[原图](https://example.org/a)\n';
+  const figures=[1,2,3].map(n=>({index:n,url:pic(n),fileName:`fig-0${n}.png`,label:`配图 ${n}`}));
+  const text={id:'wechat-md',kind:'fulltext',roleHint:'wechat_article',label:'a.md',fileName:'a.md',url:'https://mp.weixin.qq.com/s/x',
+    checked:true,markdown,figures,localBytes:new TextEncoder().encode(markdown)};
+  const figure=n=>({...supp('wechat-fig-'+n,pic(n)),roleHint:'wechat_figure',fileName:`fig-0${n}.png`});
+  ready(p,[text,figure(1)]);
+  p.replace({send,download});
+  return p;
+}
+const sent=file=>Buffer.from(file.dataBase64,'base64').toString('utf8');
+
+test('WeChat pictures are embedded in the article and a ticked one is downloaded once',async()=>{
+  const posts=[], asked=[];
+  const p=wechat(async req=>{posts.push(req);return saved(req);},async(job,it)=>{
+    if(it.localBytes) return {bytes:it.localBytes,finalUrl:it.url,trace:{ok:true}};
+    asked.push(it.url);
+    return {bytes:it.url===pic(2)?JPG:PNG,finalUrl:it.url,trace:{ok:true}};
+  });
+  await p.runIngest();
+  assert.deepEqual(asked,[pic(1),pic(2),pic(3)]);
+  const files=posts.flatMap(req=>req.files), md=sent(files[0]);
+  assert.equal(files.length,2);
+  assert.doesNotMatch(md,/qpic\.cn/);
+  assert.equal(md.split(`![图 1](data:image/png;base64,${Buffer.from(PNG).toString('base64')})`).length,3);
+  assert.ok(md.includes(`![图 2](data:image/jpeg;base64,${Buffer.from(JPG).toString('base64')})`));
+  assert.ok(md.includes('[原图](https://example.org/a)'));
+  assert.equal(files[1].dataBase64,Buffer.from(PNG).toString('base64'));
+  assert.doesNotMatch(p.state.statusText,/未嵌入/);
+});
+
+test('a WeChat picture that fails or is no picture keeps its address, and the article is still saved',async()=>{
+  const posts=[];
+  const p=wechat(async req=>{posts.push(req);return saved(req);},async(job,it)=>{
+    if(it.localBytes) return {bytes:it.localBytes,finalUrl:it.url,trace:{ok:true}};
+    if(it.url===pic(2)) throw Object.assign(new Error('HTTP 403'),{_kind:'access'});
+    return {bytes:it.url===pic(3)?new TextEncoder().encode('not a picture'):PNG,finalUrl:it.url,trace:{ok:true}};
+  });
+  await p.runIngest();
+  const md=sent(posts[0].files[0]);
+  assert.ok(md.includes(`![图 2](${pic(2)})`));
+  assert.ok(md.includes(`![图 3](${pic(3)})`));
+  assert.equal(md.split('data:image/png').length,3);
+  assert.deepEqual(Array.from(posts[0].clientTraces.filter(t=>!t.ok),t=>t.errorKind),['access','not_image']);
+  assert.match(p.state.statusText,/2 张配图未嵌入正文/);
+  assert.equal(p.state.statusTone,'warn');
+});
+
+test('a picture file chosen by hand is not replaced with the embedded one',async()=>{
+  const posts=[];
+  const p=wechat(async req=>{posts.push(req);return saved(req);},async(job,it)=>
+    ({bytes:it.localBytes||PNG,finalUrl:it.url,trace:{ok:true}}));
+  p.state.items[1].localBytes=JPG;
+  await p.runIngest();
+  const files=posts.flatMap(req=>req.files);
+  assert.equal(files[1].dataBase64,Buffer.from(JPG).toString('base64'));
+});
+
+test('cancelling while WeChat pictures are embedded writes nothing',async()=>{
+  const posts=[];
+  const p=wechat(async req=>{posts.push(req);return saved(req);},async(job,it)=>{
+    p.stopDownload(true);
+    return {bytes:PNG,finalUrl:it.url,trace:{ok:true}};
+  });
+  await p.runIngest();
+  assert.equal(posts.length,0);
+  assert.match(p.state.statusText,/已取消/);
+});
+
 test('script, Cargo.toml and Cargo.lock versions agree',()=>{
   const v=source.match(/@version\s+([^\s]+)/)[1];
   assert.ok(source.includes("const SCRIPT_VERSION = '"+v+"'"));

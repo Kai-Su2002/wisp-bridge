@@ -1048,6 +1048,8 @@
           url: bundle.meta.url || cleanWechatUrl(location.href),
           fallbackUrls: [],
           localBytes: mdBytes,
+          markdown: bundle.fullMarkdown,
+          figures: bundle.figures || [],
           viaHint: 'wechat-dom-markdown',
           contentTypeHint: 'text/markdown; charset=utf-8',
           fileName: `${safeTitle}.md`,
@@ -1543,6 +1545,18 @@
   const MAX_RAW_BYTES = 144 * 1024 * 1024;
   const BATCH_BYTES = 32 * 1024 * 1024;
   const DOWNLOAD_TIMEOUT = 180000;
+  const INLINE_FIGURE_BYTES = 10 * 1024 * 1024;
+  const INLINE_TOTAL_BYTES = 48 * 1024 * 1024;
+
+  function inlineImageMime(u8) {
+    const head = String.fromCharCode(...u8.subarray(0, 12));
+    if (head.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png';
+    if (head.startsWith('\xff\xd8\xff')) return 'image/jpeg';
+    if (/^GIF8[79]a/.test(head)) return 'image/gif';
+    if (head.startsWith('RIFF') && head.slice(8) === 'WEBP') return 'image/webp';
+    return '';
+  }
+
   function checkLength(size) {
     if (size > MAX_RAW_BYTES) throw stopError('too_large','超过单文件 144 MiB 上限，请单独在 Wisp 导入');
   }
@@ -2309,6 +2323,42 @@
     }
   }
 
+  // Wisp Study never downloads web pictures in a Markdown fulltext, and WeChat answers foreign referers with a
+  // placeholder, so the pictures travel inside the article as data: URIs. One that fails keeps its web address.
+  async function inlineWechatFigures(job, it) {
+    let markdown = it.markdown;
+    let total = 0;
+    for (const [idx, fig] of it.figures.entries()) {
+      if (job.cancelled) return;
+      if (idx) await sleep(200);
+      if (job.cancelled) return;
+      state.statusText = `正在嵌入配图 ${idx + 1}/${it.figures.length}`;
+      const started = Date.now();
+      try {
+        const fetched = await downloadFile(job, {
+          url: fig.url, fallbackUrls: [], fileName: fig.fileName, label: fig.label,
+          kind: 'supplement', roleHint: 'wechat_figure'
+        });
+        // Kept even when it is not embedded: a ticked figure is not downloaded twice.
+        job.figures.set(fig.url, fetched);
+        const { bytes } = fetched;
+        const mime = inlineImageMime(bytes);
+        if (!mime) throw stopError('not_image', '返回的内容不是可嵌入的图片');
+        if (bytes.length > INLINE_FIGURE_BYTES || total + bytes.length > INLINE_TOTAL_BYTES) {
+          throw stopError('too_large', '图片过大，未嵌入正文');
+        }
+        total += bytes.length;
+        markdown = markdown.split(`](${fig.url})`).join(`](data:${mime};base64,${bytesToBase64(bytes)})`);
+      } catch (err) {
+        job.figureMisses++;
+        job.traces.push({ ...err._trace, ok: false, label: fig.label, roleHint: 'wechat_figure',
+          requestedUrl: err._trace?.requestedUrl || fig.url, errorKind: err._kind || 'network',
+          elapsedMs: Math.max(1, Date.now() - started), error: `未嵌入正文：${err.message}` });
+      }
+    }
+    it.localBytes = new TextEncoder().encode(markdown);
+  }
+
   function taskDiagnostics(job, stage) {
     return {
       runId:job.id, scriptVersion:SCRIPT_VERSION, stage, batch:job.batch,
@@ -2368,7 +2418,10 @@
       if (bundle.meta.url !== state.meta.url) return warn('页面已经变化，请重新扫描。');
       state.meta = bundle.meta;
       const article = state.items.find(it=>it.id==='wechat-md');
-      if (article) article.localBytes = new TextEncoder().encode(bundle.fullMarkdown);
+      if (article) Object.assign(article, {
+        markdown: bundle.fullMarkdown, figures: bundle.figures || [],
+        localBytes: new TextEncoder().encode(bundle.fullMarkdown)
+      });
     }
     const chosen = state.items.filter(it=>retryId ? it.id===retryId && !it.alreadyStored : it.checked).map(it=>({...it, fallbackUrls:[...(it.fallbackUrls||[])]}));
     if (!chosen.length && (state.matched || retryId)) return warn('请选择尚未保存的文件。');
@@ -2379,7 +2432,7 @@
       paperId:state.matched?.id || '', matchedBy:state.matched?.matchedBy || '', hasMain:!!state.matched?.hasMainPdf,
       count:state.items.length, wispVersion:state.wispVersion, controller:null, interstitials:new Set(),
       failures:new Map(), remaining:new Set(chosen.map(it=>it.id)), pendingItems:[], saved:[], skipped:0,
-      files:[], traces:[], bytes:0, batch:0
+      files:[], traces:[], bytes:0, batch:0, figures:new Map(), figureMisses:0
     };
     state.scanId=newRunId();
     ++state.revision;
@@ -2392,13 +2445,16 @@
       let prev=0;
       for (const [idx,it] of chosen.entries()) {
         if (job.cancelled) break;
-        if (prev && !it.localBytes) await sleep(prev>5*1048576?1500:900);
+        const ready = !it.localBytes && job.figures.get(it.url);
+        if (prev && !it.localBytes && !ready) await sleep(prev>5*1048576?1500:900);
         if (job.cancelled) break;
         state.statusText=`(${idx+1}/${chosen.length}) ${it.label}`;
         const started = Date.now();
         let fetched;
         try {
-          fetched = await downloadFile(job,it);
+          if (it.roleHint === 'wechat_article' && it.figures?.length) await inlineWechatFigures(job,it);
+          if (job.cancelled) break;
+          fetched = ready || await downloadFile(job,it);
         } catch (err) {
           prev=0;
           const failed = { ...err._trace, ok:false, label:it.label, roleHint:it.roleHint,
@@ -2444,8 +2500,8 @@
       state.run=null;
       const msg = job.cancelled?'已取消，已提交的批次保留':job.error || (job.added?'已新建入库':'已在库中');
       const pages = job.saved.find(f=>f.kind==='fulltext')?.pages;
-      state.statusTone = job.error?'err':job.cancelled||job.remaining.size||state.ocr.length||!state.online?'warn':'ok';
-      state.statusText=`${msg} · ${job.libraryName}${job.inbox?'（筛选）':''} · 新增 ${job.saved.length}，已存 ${job.skipped}，未完成 ${job.remaining.size}${pages?' · 正文 '+pages+' 页':''}${state.online?'':' · 请刷新核对状态'}`;
+      state.statusTone = job.error?'err':job.cancelled||job.remaining.size||job.figureMisses||state.ocr.length||!state.online?'warn':'ok';
+      state.statusText=`${msg} · ${job.libraryName}${job.inbox?'（筛选）':''} · 新增 ${job.saved.length}，已存 ${job.skipped}，未完成 ${job.remaining.size}${pages?' · 正文 '+pages+' 页':''}${job.figureMisses?` · ${job.figureMisses} 张配图未嵌入正文`:''}${state.online?'':' · 请刷新核对状态'}`;
       if (moved && hostEl && isScholarlyPage() && shouldAutoMount()) rescan(true);
       else render();
     }
