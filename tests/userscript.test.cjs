@@ -10,7 +10,7 @@ const body = source.slice(0,split) + `
   globalThis.api = {
     state, saveRecentPaperCtx, collectMetadata, scanCandidates, groupKey, selectMissing,
     refreshStatus, bridgePostIngest, associatePaper, runIngest, stopDownload, fetchSmartBytes, fetchItemWithFallbacks,
-    contextLabelForLink, retryWaitMs, extractDoiFromText, dedupeUrlKey, estimateBytes,
+    contextLabelForLink, isSubstantiveWechatImg, retryWaitMs, extractDoiFromText, dedupeUrlKey, estimateBytes,
     replace({getStatus,send,log,download}) {
       if (getStatus) bridgeGetStatus=getStatus;
       if (send) bridgePostIngest=send;
@@ -324,6 +324,18 @@ test('skip interrupts a GM download while the next file still commits',async()=>
   assert.equal(sent[0].files.length,1);
   assert.equal(sent[0].clientTraces[0].errorKind,'skipped');
   assert.equal(sent[0].files[0].fileName,'data.csv');
+});
+
+test('WeChat pictures not scrolled to yet are kept, icons are not',()=>{
+  const p=page(article.url), url='https://mmbiz.qpic.cn/p/640';
+  const img=(attrs,size)=>({className:'',id:'',naturalWidth:size,naturalHeight:size,getAttribute:k=>attrs[k]??null});
+  const keeps=(attrs,size)=>p.isSubstantiveWechatImg(img(attrs,size),url);
+  const blank='data:image/svg+xml,placeholder';
+  assert.equal(keeps({'data-w':'1080',width:'100%',src:blank},1),true);
+  assert.equal(keeps({'data-src':url,src:blank},1),true);
+  assert.equal(keeps({'data-w':'1080',src:url},1080),true);
+  assert.equal(keeps({'data-w':'32',src:blank},1),false);
+  assert.equal(keeps({src:url},32),false);
 });
 
 // A WeChat article of three pictures, the first standing in it twice.

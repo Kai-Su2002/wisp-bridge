@@ -272,6 +272,9 @@
       if (/wx_emoji|emotion|avatar|qr_code_pc|profile/i.test(cls)) return false;
       const dw = parseInt(imgEl.getAttribute('data-w') || imgEl.getAttribute('width') || '0', 10);
       if (dw > 0 && dw < 64) return false;
+      // Until it is scrolled to, a picture shows a 1×1 placeholder: its natural size says nothing about the picture.
+      if (parseInt(imgEl.getAttribute('data-w') || '0', 10) > 0) return true;
+      if (!/^https?:/i.test(imgEl.currentSrc || imgEl.getAttribute('src') || '')) return true;
       const nw = imgEl.naturalWidth || 0;
       const nh = imgEl.naturalHeight || 0;
       if (nw > 0 && nw < 64 && nh > 0 && nh < 64) return false;
